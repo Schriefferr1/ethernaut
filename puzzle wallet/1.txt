@@ -1,0 +1,71 @@
+ 漏洞一：存储冲突 (Storage Collision)
+这是通关的战略基础。由于两个合约的变量定义顺序不同，导致了“张冠李戴”。
+存储槽 (Slot)	PuzzleProxy 实际存储	PuzzleWallet 逻辑视角	利用后果
+Slot 0	pendingAdmin	owner	修改 pendingAdmin = 修改 owner (夺取白名单权限)
+Slot 1	admin	maxBalance	修改 maxBalance = 修改 admin (通关目标)
+Slot EIP-1967	implementation	(无)	逻辑合约地址被保护在远端，无法直接覆盖。
+	• 攻击点 1：调用 proposeNewAdmin(你) -> 写入 Slot 0 -> 系统误以为你是 owner。
+	• 攻击点 2：调用 setMaxBalance(你) -> 写入 Slot 1 -> 系统误以为你是 admin。
+
+💣 漏洞二：Multicall 递归 (The Recursion Bomb)
+这是通关的战术手段。用于绕过安全检查并复用资金。
+1. msg.value 的幽灵复用
+delegatecall 会保留原始交易的 msg.value。
+	• 现象：你只发了一次 1 ETH。但在 multicall -> delegatecall -> multicall 的递归链条中，每一层都看到这 1 ETH。
+2. 局部变量的健忘
+代码中的防重入锁 bool depositCalled 是定义在函数内的局部变量。
+	• 漏洞：每次递归进入函数，都会生成一个新的栈帧，depositCalled 都会重置为 false。
+	• 后果：[Deposit, Multicall([Deposit])]。外层存一次，内层又存一次。花一份钱，记两份账。
+3. 为什么需要这一步？
+为了修改 Admin (Slot 1)，必须调用 setMaxBalance。
+	• 前置条件：require(address(this).balance == 0)。
+	• 手段：利用双倍记账漏洞，让 balances[你] > 实际投入。调用 execute 提款时，就能把合约里原本的“死钱”一起提空，满足余额为 0 的条件。
+
+🛠️ 铸造工具：Cast 使用指南
+在构建复杂的 Payload 时，理解 ABI 编码至关重要。
+1. 引号的作用
+	• 命令：cast calldata "multicall(bytes[])" "[0x...]"
+	• 原理：防止 Shell (终端) 把 () 解析为子命令，把 [] 解析为文件通配符。引号是给 Shell 看的保护罩。
+2. 方括号 [] 的作用
+	• 规则：看 Solidity 类型定义。
+		○ 如果类型带 [] (如 bytes[], uint256[]) -> 参数必须加 []。
+		○ 如果类型不带 [] (如 bytes, address) -> 参数不要加 []。
+	• 底层：cast 会根据是否有方括号，决定是生成“单体编码”还是复杂的“数组编码（带 Offset 和 Length）”。
+3. 嵌套构造 Payload
+因为 multicall 的参数是 bytes[]，而你要调用的内部函数也是一段 bytes 数据。
+Bash
+
+# 1. 核心层
+DEPOSIT = cast calldata "deposit()"
+# 2. 中间层 (注意数组格式)
+INNER = cast calldata "multicall(bytes[])" "[$DEPOSIT]"
+# 3. 最外层 (发动攻击)
+cast send ... "multicall(bytes[])" "[$DEPOSIT, $INNER]"
+
+🗺️ 完整的攻击复盘 (The Hacker's Path)
+	1. 篡位 Owner：
+		○ 利用 Slot 0 冲突。
+		○ 执行 proposeNewAdmin(player)。
+	2. 获取权限：
+		○ 作为 Owner，执行 addToWhitelist(player)。
+	3. 虚增余额：
+		○ 利用 Multicall 递归 + msg.value 复用。
+		○ 执行 multicall([deposit, multicall([deposit])])。
+		○ 记账余额翻倍。
+	4. 洗劫合约：
+		○ 执行 execute() 提走所有资金。
+		○ 达成 Proxy.balance == 0 的条件。
+	5. 夺取 Admin：
+		○ 利用 Slot 1 冲突。
+		○ 执行 setMaxBalance(uint256(player))。
+		○ Slot 1 被覆盖，Proxy 的 Admin 变成你。
+1. 生成 deposit() 的数据：
+Bash
+
+# 结果通常是 0xd0e30db0
+cast calldata "deposit()"
+生成 multicall([deposit()]) 的数据（内层）：
+Bash
+
+# 注意方括号，这是数组
+cast calldata "multicall(bytes[])" "[0xd0e30db0]"
